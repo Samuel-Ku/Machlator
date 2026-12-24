@@ -5,11 +5,17 @@
 #include <sched.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <string>
 #include <thread>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
 
 #include "jni_text.hpp"
 
@@ -492,6 +498,392 @@ bool host_trust(const machlator::frameworks::HostTrustQuery& q, std::string& why
 
 #include "host_tls_jni.inl"
 
+// --- DualShock 4 RGB LED off --------------------------------------------------------------------------------
+// CyPort does not use controller lights itself; keep the DualShock 4 player LED dark for the whole session
+// through the public InputDevice/LightsManager API. The session stays open while the controller is connected,
+// and the 500 ms poll also catches a controller connected after the game started.
+constexpr jint kLightTypeInput = 10001;
+constexpr jint kLedColorOff = static_cast<jint>(0xFF000000u);
+constexpr int kLedPollMs = 500;
+
+bool clear_java_exception(JNIEnv* env, const char* where) {
+    if (!env->ExceptionCheck()) return false;
+    MLR_LOGW("LED", "Java exception while %s", where);
+    env->ExceptionDescribe();
+    env->ExceptionClear();
+    return true;
+}
+
+struct LedJni {
+    jclass activity_thread = nullptr;
+    jclass state_builder = nullptr;
+    jclass request_builder = nullptr;
+    jmethodID current_application = nullptr;
+    jmethodID get_system_service = nullptr;
+    jmethodID get_input_device_ids = nullptr;
+    jmethodID get_input_device = nullptr;
+    jmethodID get_lights_manager = nullptr;
+    jmethodID get_lights = nullptr;
+    jmethodID get_light_state = nullptr;
+    jmethodID open_session = nullptr;
+    jmethodID list_size = nullptr;
+    jmethodID list_get = nullptr;
+    jmethodID light_get_type = nullptr;
+    jmethodID light_has_rgb = nullptr;
+    jmethodID state_builder_ctor = nullptr;
+    jmethodID state_set_color = nullptr;
+    jmethodID state_build = nullptr;
+    jmethodID state_get_color = nullptr;
+    jmethodID request_builder_ctor = nullptr;
+    jmethodID request_add_light = nullptr;
+    jmethodID request_build = nullptr;
+    jmethodID session_request_lights = nullptr;
+    jmethodID session_close = nullptr;
+};
+
+bool resolve_led_jni(JNIEnv* env, LedJni& j) {
+    auto cls = [&](const char* name) -> jclass {
+        jclass c = env->FindClass(name);
+        if (!c) {
+            MLR_LOGE("LED", "FindClass failed: %s", name);
+            env->ExceptionDescribe();
+            env->ExceptionClear();
+        }
+        return c;
+    };
+    auto method = [&](jclass c, const char* name, const char* sig, bool is_static = false) -> jmethodID {
+        jmethodID m = is_static ? env->GetStaticMethodID(c, name, sig) : env->GetMethodID(c, name, sig);
+        if (!m) {
+            MLR_LOGE("LED", "Missing Android light API %s%s", name, sig);
+            env->ExceptionDescribe();
+            env->ExceptionClear();
+        }
+        return m;
+    };
+    bool ok = true;
+
+    jclass c = cls("android/app/ActivityThread");
+    if (!c) return false;
+    j.activity_thread = static_cast<jclass>(env->NewGlobalRef(c));
+    j.current_application = method(c, "currentApplication", "()Landroid/app/Application;", true);
+    env->DeleteLocalRef(c);
+    ok = ok && j.activity_thread && j.current_application;
+
+    c = cls("android/content/Context");
+    if (c) j.get_system_service = method(c, "getSystemService", "(Ljava/lang/String;)Ljava/lang/Object;");
+    ok = ok && c && j.get_system_service;
+    if (c) env->DeleteLocalRef(c);
+
+    c = cls("android/hardware/input/InputManager");
+    if (c) {
+        j.get_input_device_ids = method(c, "getInputDeviceIds", "()[I");
+        j.get_input_device = method(c, "getInputDevice", "(I)Landroid/view/InputDevice;");
+    }
+    ok = ok && c && j.get_input_device_ids && j.get_input_device;
+    if (c) env->DeleteLocalRef(c);
+
+    c = cls("android/view/InputDevice");
+    if (c) j.get_lights_manager = method(c, "getLightsManager", "()Landroid/hardware/lights/LightsManager;");
+    ok = ok && c && j.get_lights_manager;
+    if (c) env->DeleteLocalRef(c);
+
+    c = cls("android/hardware/lights/LightsManager");
+    if (c) {
+        j.get_lights = method(c, "getLights", "()Ljava/util/List;");
+        j.get_light_state = method(c, "getLightState",
+                                    "(Landroid/hardware/lights/Light;)Landroid/hardware/lights/LightState;");
+        j.open_session = method(c, "openSession", "()Landroid/hardware/lights/LightsManager$LightsSession;");
+    }
+    ok = ok && c && j.get_lights && j.get_light_state && j.open_session;
+    if (c) env->DeleteLocalRef(c);
+
+    c = cls("android/hardware/lights/LightsManager$LightsSession");
+    if (c) {
+        j.session_request_lights =
+            method(c, "requestLights", "(Landroid/hardware/lights/LightsRequest;)V");
+        j.session_close = method(c, "close", "()V");
+    }
+    ok = ok && c && j.session_request_lights && j.session_close;
+    if (c) env->DeleteLocalRef(c);
+
+    c = cls("java/util/List");
+    if (c) {
+        j.list_size = method(c, "size", "()I");
+        j.list_get = method(c, "get", "(I)Ljava/lang/Object;");
+    }
+    ok = ok && c && j.list_size && j.list_get;
+    if (c) env->DeleteLocalRef(c);
+
+    c = cls("android/hardware/lights/Light");
+    if (c) {
+        j.light_get_type = method(c, "getType", "()I");
+        j.light_has_rgb = method(c, "hasRgbControl", "()Z");
+    }
+    ok = ok && c && j.light_get_type && j.light_has_rgb;
+    if (c) env->DeleteLocalRef(c);
+
+    c = cls("android/hardware/lights/LightState$Builder");
+    if (c) {
+        j.state_builder = static_cast<jclass>(env->NewGlobalRef(c));
+        j.state_builder_ctor = method(c, "<init>", "()V");
+        j.state_set_color = method(c, "setColor", "(I)Landroid/hardware/lights/LightState$Builder;");
+        j.state_build = method(c, "build", "()Landroid/hardware/lights/LightState;");
+    }
+    ok = ok && c && j.state_builder && j.state_builder_ctor && j.state_set_color && j.state_build;
+    if (c) env->DeleteLocalRef(c);
+
+    c = cls("android/hardware/lights/LightState");
+    if (c) j.state_get_color = method(c, "getColor", "()I");
+    ok = ok && c && j.state_get_color;
+    if (c) env->DeleteLocalRef(c);
+
+    c = cls("android/hardware/lights/LightsRequest$Builder");
+    if (c) {
+        j.request_builder = static_cast<jclass>(env->NewGlobalRef(c));
+        j.request_builder_ctor = method(c, "<init>", "()V");
+        j.request_add_light =
+            method(c, "addLight",
+                   "(Landroid/hardware/lights/Light;Landroid/hardware/lights/LightState;)"
+                   "Landroid/hardware/lights/LightsRequest$Builder;");
+        j.request_build = method(c, "build", "()Landroid/hardware/lights/LightsRequest;");
+    }
+    ok = ok && c && j.request_builder && j.request_builder_ctor && j.request_add_light && j.request_build;
+    if (c) env->DeleteLocalRef(c);
+
+    return ok;
+}
+
+void close_led_session(JNIEnv* env, const LedJni& j, jobject session) {
+    if (!session) return;
+    env->CallVoidMethod(session, j.session_close);
+    clear_java_exception(env, "closing LightsSession");
+    env->DeleteGlobalRef(session);
+}
+
+void led_poll(JNIEnv* env, const LedJni& j, jobject app, std::unordered_map<jint, jobject>& sessions) {
+    auto drop_session = [&](jint id, const char* reason) {
+        const auto it = sessions.find(id);
+        if (it == sessions.end()) return;
+        MLR_LOGI("LED", "Controller %d %s; closing lights session", static_cast<int>(id), reason);
+        close_led_session(env, j, it->second);
+        sessions.erase(it);
+    };
+
+    jstring service_name = env->NewStringUTF("input");
+    if (!service_name) {
+        clear_java_exception(env, "creating input service name");
+        return;
+    }
+    jobject input_manager = env->CallObjectMethod(app, j.get_system_service, service_name);
+    if (clear_java_exception(env, "Context.getSystemService(input)")) return;
+    if (!input_manager) return;
+
+    jintArray ids_array = static_cast<jintArray>(env->CallObjectMethod(input_manager, j.get_input_device_ids));
+    if (clear_java_exception(env, "InputManager.getInputDeviceIds")) return;
+    if (!ids_array) return;
+    const jsize count = env->GetArrayLength(ids_array);
+    std::vector<jint> ids(static_cast<size_t>(count > 0 ? count : 0));
+    if (count > 0) env->GetIntArrayRegion(ids_array, 0, count, ids.data());
+    if (clear_java_exception(env, "reading input device ids")) return;
+
+    std::unordered_set<jint> present(ids.begin(), ids.end());
+    for (auto it = sessions.begin(); it != sessions.end();) {
+        if (present.count(it->first) == 0) {
+            MLR_LOGI("LED", "Controller %d disconnected; closing lights session", static_cast<int>(it->first));
+            close_led_session(env, j, it->second);
+            it = sessions.erase(it);
+        } else {
+            ++it;
+        }
+    }
+
+    for (const jint id : ids) {
+        jobject device = env->CallObjectMethod(input_manager, j.get_input_device, id);
+        if (clear_java_exception(env, "InputManager.getInputDevice")) continue;
+        if (!device) {
+            drop_session(id, "is gone");
+            continue;
+        }
+        jobject lights_manager = env->CallObjectMethod(device, j.get_lights_manager);
+        if (clear_java_exception(env, "InputDevice.getLightsManager")) continue;
+        if (!lights_manager) {
+            drop_session(id, "has no lights manager");
+            continue;
+        }
+        jobject lights = env->CallObjectMethod(lights_manager, j.get_lights);
+        if (clear_java_exception(env, "LightsManager.getLights")) continue;
+        if (!lights) {
+            drop_session(id, "has no lights");
+            continue;
+        }
+        const jint light_count = env->CallIntMethod(lights, j.list_size);
+        if (clear_java_exception(env, "List.size")) continue;
+
+        std::vector<jobject> rgb_lights;
+        for (jint k = 0; k < light_count; ++k) {
+            jobject light = env->CallObjectMethod(lights, j.list_get, k);
+            if (clear_java_exception(env, "List.get")) continue;
+            if (!light) continue;
+            const jint type = env->CallIntMethod(light, j.light_get_type);
+            if (clear_java_exception(env, "Light.getType")) continue;
+            const jboolean has_rgb = env->CallBooleanMethod(light, j.light_has_rgb);
+            if (clear_java_exception(env, "Light.hasRgbControl")) continue;
+            if (type == kLightTypeInput && has_rgb == JNI_TRUE) rgb_lights.push_back(light);
+        }
+        if (rgb_lights.empty()) {
+            drop_session(id, "has no RGB player light");
+            continue;
+        }
+
+        auto session_it = sessions.find(id);
+        jobject session = session_it == sessions.end() ? nullptr : session_it->second;
+        const bool opened = session == nullptr;
+        if (opened) {
+            jobject local_session = env->CallObjectMethod(lights_manager, j.open_session);
+            if (clear_java_exception(env, "LightsManager.openSession") || !local_session) continue;
+            session = env->NewGlobalRef(local_session);
+            if (!session) continue;
+            sessions.emplace(id, session);
+        }
+
+        bool needs_request = opened;
+        if (!needs_request) {
+            for (const jobject light : rgb_lights) {
+                jobject state = env->CallObjectMethod(lights_manager, j.get_light_state, light);
+                if (clear_java_exception(env, "LightsManager.getLightState") || !state) {
+                    needs_request = true;
+                    break;
+                }
+                const jint color = env->CallIntMethod(state, j.state_get_color);
+                if (clear_java_exception(env, "LightState.getColor")) {
+                    needs_request = true;
+                    break;
+                }
+                if (color != kLedColorOff) {
+                    needs_request = true;
+                    break;
+                }
+            }
+        }
+        if (!needs_request) continue;
+
+        bool built = true;
+        jobject request_builder = env->NewObject(j.request_builder, j.request_builder_ctor);
+        if (clear_java_exception(env, "new LightsRequest.Builder") || !request_builder) built = false;
+        for (size_t n = 0; built && n < rgb_lights.size(); ++n) {
+            jobject state_builder = env->NewObject(j.state_builder, j.state_builder_ctor);
+            if (clear_java_exception(env, "new LightState.Builder") || !state_builder) {
+                built = false;
+                break;
+            }
+            jobject with_color = env->CallObjectMethod(state_builder, j.state_set_color, kLedColorOff);
+            if (clear_java_exception(env, "LightState.Builder.setColor") || !with_color) {
+                built = false;
+                break;
+            }
+            jobject light_state = env->CallObjectMethod(with_color, j.state_build);
+            if (clear_java_exception(env, "LightState.Builder.build") || !light_state) {
+                built = false;
+                break;
+            }
+            jobject with_light =
+                env->CallObjectMethod(request_builder, j.request_add_light, rgb_lights[n], light_state);
+            if (clear_java_exception(env, "LightsRequest.Builder.addLight") || !with_light) {
+                built = false;
+                break;
+            }
+        }
+        jobject request = nullptr;
+        if (built) {
+            request = env->CallObjectMethod(request_builder, j.request_build);
+            if (clear_java_exception(env, "LightsRequest.Builder.build") || !request) built = false;
+        }
+        if (!built) {
+            if (opened) {
+                sessions.erase(id);
+                close_led_session(env, j, session);
+            }
+            continue;
+        }
+        env->CallVoidMethod(session, j.session_request_lights, request);
+        if (clear_java_exception(env, "LightsSession.requestLights")) {
+            if (sessions.erase(id) > 0) close_led_session(env, j, session);
+            MLR_LOGW("LED", "Controller %d: requestLights failed; retrying", static_cast<int>(id));
+            continue;
+        }
+        if (opened) {
+            MLR_LOGI("LED", "Controller RGB LED off: device %d, color 0xff000000", static_cast<int>(id));
+        }
+    }
+}
+
+void led_off_main(JavaVM* vm) {
+    JNIEnv* env = nullptr;
+    if (vm->AttachCurrentThread(&env, nullptr) != JNI_OK || !env) {
+        MLR_LOGE("LED", "Controller RGB LED thread: AttachCurrentThread failed");
+        return;
+    }
+    LedJni j;
+    if (!resolve_led_jni(env, j)) {
+        MLR_LOGE("LED", "Controller RGB LED automation unavailable: required Android APIs not found");
+        vm->DetachCurrentThread();
+        return;
+    }
+    MLR_LOGI("LED", "Controller RGB LED automation armed (DualShock RGB -> 0xff000000)");
+
+    jobject app = nullptr;
+    bool context_failed = false;
+    for (int attempt = 0; attempt < 20 && !app && !context_failed; ++attempt) {
+        if (env->PushLocalFrame(16) != 0) {
+            clear_java_exception(env, "PushLocalFrame");
+            break;
+        }
+        jobject local_app = env->CallStaticObjectMethod(j.activity_thread, j.current_application);
+        if (clear_java_exception(env, "ActivityThread.currentApplication")) {
+            context_failed = true;
+        } else if (local_app) {
+            app = env->NewGlobalRef(local_app);
+        }
+        env->PopLocalFrame(nullptr);
+        if (!app && !context_failed) std::this_thread::sleep_for(std::chrono::milliseconds(250));
+    }
+    if (!app) {
+        MLR_LOGE("LED", "Controller RGB LED automation unavailable: no Application context");
+        vm->DetachCurrentThread();
+        return;
+    }
+
+    std::unordered_map<jint, jobject> sessions;
+    for (;;) {
+        if (env->PushLocalFrame(512) == 0) {
+            led_poll(env, j, app, sessions);
+            env->PopLocalFrame(nullptr);
+        } else {
+            clear_java_exception(env, "PushLocalFrame(512)");
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(kLedPollMs));
+    }
+}
+
+std::atomic<bool> g_led_thread_started{false};
+
+void start_led_off(JNIEnv* env) {
+    bool expected = false;
+    if (!g_led_thread_started.compare_exchange_strong(expected, true)) return;
+    JavaVM* vm = nullptr;
+    if (env->GetJavaVM(&vm) != JNI_OK || !vm) {
+        g_led_thread_started.store(false);
+        MLR_LOGW("LED", "Controller RGB LED automation not started: no JavaVM");
+        return;
+    }
+    try {
+        std::thread(led_off_main, vm).detach();
+    } catch (const std::exception& e) {
+        g_led_thread_started.store(false);
+        MLR_LOGW("LED", "Controller RGB LED automation not started: %s", e.what());
+    }
+}
+
 }  // namespace
 
 extern "C" JNIEXPORT void JNICALL
@@ -834,6 +1226,8 @@ Java_com_K1rAQu_Machlator_MachlatorJni_nativeRunGame(
         if (tag) setenv("MACHLATOR_LOCALE", jstring_to_std(env, tag).c_str(), 1);
     }
 
+    // CyPort POCO: keep the DualShock 4 / DualSense player LED dark for the session (public LightsManager API).
+    start_led_off(env);
     int ret = machlator::game::run_game(cfg);
 
     if (window) {

@@ -21,6 +21,9 @@ the newer profiles/game-runner split. This fork adds the CyPort/owner pieces tha
 - **Kept dedicated image memory** (`runtime/graphics/vulkan/gpu_allocator.{hpp,cpp}`, `vk_context.{hpp,cpp}`): PR #143's
   dedicated image allocation cache we built for CyPort — released image memory is kept (cap 192 / 448 MiB, pieces up to
   48 MiB, 60 s expiry) and reused by the next image of about the size. Upstream already keeps large *buffer* memory.
+- **DualShock 4 / DualSense RGB LED off** (`android-app/src/main/cpp/jni_bridge.cpp`): the background thread from
+  CyPort's `LedOff.patch` uses `InputManager`/`LightsManager` to keep `LIGHT_TYPE_INPUT` RGB lights at `0xFF000000`
+  for the session (500 ms poll catches a controller connected after start). No launcher setting or extra permission.
 
 ## CyPort-Android work to bring over next
 
