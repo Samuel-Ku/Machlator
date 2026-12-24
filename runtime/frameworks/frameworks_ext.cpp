@@ -373,6 +373,35 @@ int compare_utf16(const std::u16string& x, const std::u16string& y, bool fold, b
     if (j < y.size()) return -1;
     return 0;
 }
+struct CFRangeShim {
+    long location;
+    long length;
+};
+
+// CFStringFind(str, find, compareOptions): first UTF-16 match, like CFStringCompare above (case-insensitive bit 1).
+CFRangeShim cf_string_find(void* str, void* find, uint32_t options) {
+    if (!str || !find) return {-1, 0};
+    const std::u16string hay = cf_string_utf16(str), needle = cf_string_utf16(find);
+    if (needle.size() > hay.size()) return {-1, 0};
+    const bool ci = (options & 1u) != 0;
+    for (size_t i = 0; i + needle.size() <= hay.size(); ++i) {
+        bool same = true;
+        for (size_t j = 0; j < needle.size(); ++j) {
+            char16_t a = hay[i + j], b = needle[j];
+            if (ci) {
+                if (a >= u'A' && a <= u'Z') a = static_cast<char16_t>(a + 32);
+                if (b >= u'A' && b <= u'Z') b = static_cast<char16_t>(b + 32);
+            }
+            if (a != b) {
+                same = false;
+                break;
+            }
+        }
+        if (same) return {static_cast<long>(i), static_cast<long>(needle.size())};
+    }
+    return {-1, 0};
+}
+
 long cf_string_compare(void* a, void* b, uint64_t flags) {
     constexpr uint64_t kCaseInsensitive = 1, kBackwards = 4, kAnchored = 8, kNumerically = 64, kForcedOrdering = 512;
     if (const uint64_t other = flags & ~(kCaseInsensitive | kBackwards | kAnchored | kNumerically | kForcedOrdering)) {
@@ -791,6 +820,7 @@ void register_extended_framework_shims(loader::SymbolResolver& resolver) {
         return cf_string_create_with_characters(alloc, chars, n);
     });
     reg_cf("_CFStringCompare", &cf_string_compare);
+    reg_cf("_CFStringFind", &cf_string_find);
     reg_cf("_CFURLCreateFromFileSystemRepresentation", +[](void*, const uint8_t* p, long n, bool) -> void* {
         std::string s(reinterpret_cast<const char*>(p), static_cast<size_t>(n));
         return make_cf_const(strdup(s.c_str()));

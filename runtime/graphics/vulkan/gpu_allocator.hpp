@@ -69,6 +69,8 @@ public:
         uint64_t waited_grow = 0;  // found a pool dry, then took from the block another thread was making
         uint64_t kept = 0, kept_bytes = 0;      // released buffers' memory held for the next ones now
         uint64_t reused = 0, reused_bytes = 0;  // large buffers that took such memory (window)
+        uint64_t kept_img = 0, kept_img_bytes = 0;      // released images' dedicated memory held now
+        uint64_t reused_img = 0, reused_img_bytes = 0;  // images that took such memory (window)
         // Per pool: "buf t1 map: 3 x 16 MiB, used 40.1, free 7.9 (largest 4.0)" joined by "; ".
         std::string per_pool;
     };
@@ -99,6 +101,10 @@ public:
     // Such memory of `need` to `most` bytes for a new buffer. Its contents are what the last buffer left.
     bool reuse_buffer_memory(uint32_t mem_type, VkDeviceSize need, VkDeviceSize most, VkDeviceMemory& mem,
                              VkDeviceSize& bytes);
+    // Dedicated image memory of released images, kept for the next image of about the size (CyPort POCO / PR #143).
+    void release_image_memory(VkDeviceMemory mem, VkDeviceSize bytes, uint32_t mem_type, uint8_t kind);
+    bool reuse_image_memory(uint32_t mem_type, VkDeviceSize need, VkDeviceSize most, VkDeviceMemory& mem,
+                            VkDeviceSize& bytes);
     // Frees every empty block now and wakes the reserve thread for queued frees (onTrimMemory).
     void trim();
 
@@ -137,10 +143,12 @@ private:
     };
     std::mutex free_mtx_;
     std::vector<QueuedFree> queued_;
-    void free_kept(const std::vector<KeptMemory::Piece>& gone);  // onto the queue of the reserve thread
+    void free_kept(const std::vector<KeptMemory::Piece>& gone, uint8_t kind = VkContext::kAllocBuffer);
     std::mutex kept_mtx_;
     KeptMemory kept_;
+    KeptMemory kept_img_;
     uint64_t w_reused_ = 0, w_reused_bytes_ = 0;
+    uint64_t w_reused_img_ = 0, w_reused_img_bytes_ = 0;
 
     // Window counters that are not per pool.
     std::atomic<uint64_t> w_oversize_{0}, w_unpooled_{0}, w_queued_frees_{0}, w_queued_free_bytes_{0},

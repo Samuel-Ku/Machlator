@@ -2767,6 +2767,22 @@ loader::LoadedImage* load_game_image(const std::string& exe_path, loader::DyldRu
     objc::register_macho_objc_metadata(*main_img);
     run_classes_hooks(*main_img);
     if (profile) profile->image_ready(gi);
+    // CyPort owner mod stack: <game_root>/red4ext/RED4ext.dylib is loaded when present. Its initializers run with the
+    // rest in run_all_initializers() before the entry point; TweakXL/ArchiveXL/Codeware plugins are loaded by RED4ext.
+    if (!cfg.game_root.empty()) {
+        const std::string red4ext_dylib = cfg.game_root + "/red4ext/RED4ext.dylib";
+        if (access(red4ext_dylib.c_str(), F_OK) == 0) {
+            std::string red_err;
+            if (auto* red_img = dyld.load_image(red4ext_dylib.c_str(), red_err, false)) {
+                (void)red_img;
+                MLR_LOGI(kTag, "RED4ext: loaded %s (images now %u)", red4ext_dylib.c_str(), dyld.image_count());
+            } else {
+                MLR_LOGW(kTag, "RED4ext: failed to load %s: %s", red4ext_dylib.c_str(), red_err.c_str());
+            }
+        } else {
+            MLR_LOGI(kTag, "RED4ext: %s not present; not loading", red4ext_dylib.c_str());
+        }
+    }
     return main_img;
 }
 

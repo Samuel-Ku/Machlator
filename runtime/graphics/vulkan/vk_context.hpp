@@ -84,6 +84,8 @@ struct VkAllocatedImage {
     uint32_t samples = 1;  // a pixel (multisampling)
     VkImageLayout current_layout = VK_IMAGE_LAYOUT_UNDEFINED;
     VkDeviceSize alloc_bytes = 0;  // device memory behind it (VkContext's memory statistics)
+    uint32_t mem_type = UINT32_MAX;  // of the dedicated allocation (kept-image-memory reuse, PR #143)
+    VkDeviceSize memory_bytes = 0;   // the piece held (a reused one may be larger than the request)
 };
 
 // Placement of a new buffer / image inside a larger allocation the caller owns (Metal heaps: heapmem in

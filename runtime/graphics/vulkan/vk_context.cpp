@@ -3708,7 +3708,12 @@ bool VkContext::create_image(
         VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
         mai.allocationSize = req.size;
         mai.memoryTypeIndex = mem_type;
-        if (alloc_memory(mai, out_img.memory, kAllocImage) != VK_SUCCESS) {
+        // Memory a just-released image of about this size left behind (PR #143 / CyPort POCO): vkAllocateMemory of a
+        // streamed texture costs 13-25 ms on Adreno, the kept-piece lookup nothing.
+        const bool reused = allocator_ && allocator_->reuse_image_memory(mem_type, req.size, req.size + req.size / 4,
+                                                                         out_img.memory, out_img.memory_bytes);
+        if (!reused) out_img.memory_bytes = req.size;
+        if (!reused && alloc_memory(mai, out_img.memory, kAllocImage) != VK_SUCCESS) {
             vkDestroyImage(device_, out_img.image, nullptr);
             out_img.image = VK_NULL_HANDLE;
             return false;
@@ -3716,12 +3721,17 @@ bool VkContext::create_image(
         if (const VkResult br = vkBindImageMemory(device_, out_img.image, out_img.memory, 0); br != VK_SUCCESS) {
             MLR_LOGE(kTag, "create_image: vkBindImageMemory failed (VkResult %d, %llu bytes)", static_cast<int>(br),
                      static_cast<unsigned long long>(req.size));
-            free_memory(out_img.memory, req.size, kAllocImage);
+            if (reused && allocator_) {
+                allocator_->release_image_memory(out_img.memory, out_img.memory_bytes, mem_type, kAllocImage);
+            } else {
+                free_memory(out_img.memory, out_img.memory_bytes, kAllocImage);
+            }
             out_img.memory = VK_NULL_HANDLE;
             vkDestroyImage(device_, out_img.image, nullptr);
             out_img.image = VK_NULL_HANDLE;
             return false;
         }
+        out_img.mem_type = mem_type;
         noted(out_img.memory, 0);
         out_img.alloc_bytes = req.size;
         mem_images_.fetch_add(req.size, std::memory_order_relaxed);
@@ -4106,13 +4116,19 @@ void VkContext::destroy_image(VkAllocatedImage& img) {
             mem_images_.fetch_sub(img.alloc_bytes, std::memory_order_relaxed);
             img.alloc_bytes = 0;
         }
-        // On the allocator's thread when it runs: vkFreeMemory of a large image takes milliseconds.
-        if (allocator_) {
+        // Kept for the next image of about this size; what the cache does not take is freed on the allocator's thread
+        // (vkFreeMemory of a large image takes milliseconds).
+        const VkDeviceSize piece = img.memory_bytes ? img.memory_bytes : freed_bytes;
+        if (allocator_ && img.mem_type != UINT32_MAX) {
+            allocator_->release_image_memory(img.memory, piece, img.mem_type, kAllocImage);
+        } else if (allocator_) {
             allocator_->queue_free(img.memory, freed_bytes, kAllocImage);
         } else {
             free_memory(img.memory, freed_bytes, kAllocImage);
         }
         img.memory = VK_NULL_HANDLE;
+        img.mem_type = UINT32_MAX;
+        img.memory_bytes = 0;
     }
 }
 

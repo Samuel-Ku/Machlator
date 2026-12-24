@@ -774,8 +774,14 @@ public:
         serve_user_ini(cfg.data_dir);
         register_engine_hooks();
         auto on = [](const char* name) {
-            const char* v = std::getenv(name);
-            return v && *v == '1';
+            if (const char* v = std::getenv(name); v && *v == '1') return true;
+            // CyPort-Android / POCO switches keep their CYPORT_* spelling as aliases.
+            static constexpr const char* kPrefix = "MACHLATOR_";
+            if (std::string(name).rfind(kPrefix, 0) == 0) {
+                const std::string alias = std::string("CYPORT_") + (name + std::strlen(kPrefix));
+                if (const char* v = std::getenv(alias.c_str()); v && *v == '1') return true;
+            }
+            return false;
         };
         gfx::metal::set_probe_skip(on("MACHLATOR_PROBE_SKIP"));
         gfx::metal::set_ao_tile(on("MACHLATOR_AO_TILE"));

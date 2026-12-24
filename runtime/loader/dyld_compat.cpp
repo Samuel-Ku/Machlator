@@ -385,12 +385,14 @@ void* DyldRuntime::lookup_symbol(LoadedImage* image, const std::string& name) co
     if (image) {
         uint64_t vm_off = 0;
         bool is_weak = false;
-        // Mach-O C symbols are prefixed with '_'
-        std::string mangled = (!name.empty() && name[0] == '_') ? name : ("_" + name);
-        if (image->parsed.find_export(mangled, vm_off, is_weak)) {
+        // Mach-O prefixes every C/C++ symbol with '_'. dlsym callers pass either the C name
+        // ("malloc") or the Itanium C++ mangled name ("_ZN..."). Try the exact spelling and the
+        // one-underscore-prefixed nlist spelling (CyPort owner mod stack / RED4ext compatibility).
+        const std::string prefixed = "_" + name;
+        if (image->parsed.find_export(name, vm_off, is_weak)) {
             return reinterpret_cast<void*>(image->base + vm_off);
         }
-        if (image->parsed.find_export(name, vm_off, is_weak)) {
+        if (image->parsed.find_export(prefixed, vm_off, is_weak)) {
             return reinterpret_cast<void*>(image->base + vm_off);
         }
     }
